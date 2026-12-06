@@ -104,9 +104,19 @@ start() {
 
 stop() {
   if is_running; then
-    kill "$(cat "$pidfile")" 2>/dev/null || true
-    sleep 1
-    kill -9 "$(cat "$pidfile")" 2>/dev/null || true
+    local pid
+    pid="$(cat "$pidfile")"
+    kill "$pid" 2>/dev/null || true
+    # On SIGTERM the collector writes the history samples it holds in RAM to HISTORY_FILE
+    # before it exits; give it up to 15 s instead of 1 s.
+    for _ in $(seq 1 30); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.5
+    done
+    # Kill only if that PID is still our collector (a PID is reused once the process is gone).
+    if grep -qs "collector.py" "/proc/${pid}/cmdline"; then
+      kill -9 "$pid" 2>/dev/null || true
+    fi
   fi
   rm -f "$pidfile"
   echo "Stopped Disk Talkers"
