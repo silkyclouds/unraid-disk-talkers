@@ -135,3 +135,85 @@ function disk_talkers_dependency_blocked_response(array $config): array {
 function disk_talkers_payload_is_dependency_blocked(array $payload): bool {
     return !empty($payload['dependency_blocked']) || (!empty($payload['collector_mode']) && $payload['collector_mode'] === 'dependency-blocked');
 }
+
+// Plugins that install python3 and are no longer supported, by their /boot/config/plugins folder.
+const DISK_TALKERS_PYTHON_END_OF_SUPPORT = [
+    'dwpython' => ['name' => 'Python 3 for UNRAID', 'date' => '2026-11-30'],
+];
+
+// Where python3 comes from: a Python Toolkit wrapper, a package record of pkgtools (and the plugin folder or
+// /boot/extra the package was installed from), or unknown. Read-only; cached until python3 or the packages change.
+function disk_talkers_python_provider(string $pythonPath): array {
+    $resolved = realpath($pythonPath) ?: $pythonPath;
+    $packagesDir = '/var/lib/pkgtools/packages';
+    $toolkitInstances = '/boot/config/plugins/python.toolkit/instances.json';
+    $cacheFile = '/tmp/disk.talkers/python-provider.json';
+    $key = implode('|', [$pythonPath, $resolved, (string) @filemtime($resolved), (string) @filemtime($packagesDir),
+        (string) @filemtime($toolkitInstances), is_file('/boot/config/plugins/dwpython.plg') ? '1' : '0']);
+    $cached = is_file($cacheFile) ? json_decode((string) file_get_contents($cacheFile), true) : null;
+    if (is_array($cached) && ($cached['key'] ?? '') === $key) {
+        return $cached;
+    }
+
+    $provider = [
+        'key' => $key,
+        'path' => $pythonPath,
+        'resolved' => $resolved,
+        'version' => trim((string) shell_exec(escapeshellarg($pythonPath) . ' --version 2>&1')),
+        'kind' => 'unknown',
+        'owner' => 'unknown source',
+        'package' => '',
+        'location' => '',
+        'end_of_support' => '',
+    ];
+
+    $handle = @fopen($resolved, 'r');
+    $marker = $handle ? [fgets($handle, 256), (string) fgets($handle, 256)][1] : '';
+    if ($handle) {
+        fclose($handle);
+    }
+    if (preg_match('/^# python\.toolkit:([a-f0-9]{8}):python$/', rtrim($marker), $match) === 1) {
+        $instances = json_decode((string) @file_get_contents($toolkitInstances), true);
+        $provider['kind'] = 'python-toolkit';
+        $provider['owner'] = 'Python Toolkit instance ' . ($instances[$match[1]]['name'] ?? $match[1]);
+    } else {
+        $wanted = array_unique(["\n" . ltrim($resolved, '/') . "\n", "\n" . ltrim($pythonPath, '/') . "\n"]);
+        foreach (glob($packagesDir . '/*') ?: [] as $record) {
+            $text = (string) @file_get_contents($record);
+            foreach ($wanted as $needle) {
+                if (strpos($text, $needle) === false) {
+                    continue;
+                }
+                $provider['package'] = basename($record);
+                if (preg_match('/^PACKAGE LOCATION:\s*(\S+)/m', $text, $location) === 1) {
+                    $provider['location'] = $location[1];
+                }
+                break 2;
+            }
+        }
+        if ($provider['package'] !== '') {
+            $provider['kind'] = 'package';
+            $provider['owner'] = 'package ' . $provider['package'];
+            if (preg_match('#^/boot/config/plugins/([^/]+)/#', $provider['location'], $plugin) === 1) {
+                $provider['kind'] = 'plugin';
+                $provider['owner'] = $plugin[1] . ' plugin';
+                $eos = DISK_TALKERS_PYTHON_END_OF_SUPPORT[$plugin[1]] ?? null;
+                if ($eos !== null) {
+                    $provider['owner'] = $eos['name'] . ' plugin';
+                    $provider['end_of_support'] = $eos['date'];
+                }
+            } elseif (strpos($provider['location'], '/boot/extra/') === 0) {
+                $provider['kind'] = 'boot-extra';
+                $provider['owner'] = '/boot/extra package ' . $provider['package'];
+            }
+        } elseif (is_file('/boot/config/plugins/dwpython.plg')) {
+            $provider['kind'] = 'plugin';
+            $provider['owner'] = DISK_TALKERS_PYTHON_END_OF_SUPPORT['dwpython']['name'] . ' plugin';
+            $provider['end_of_support'] = DISK_TALKERS_PYTHON_END_OF_SUPPORT['dwpython']['date'];
+        }
+    }
+
+    @mkdir(dirname($cacheFile), 0755, true);
+    @file_put_contents($cacheFile, json_encode($provider, JSON_UNESCAPED_SLASHES), LOCK_EX);
+    return $provider;
+}

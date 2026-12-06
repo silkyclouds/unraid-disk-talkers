@@ -212,6 +212,11 @@ html.dt-host-light .dt-tooltip {
   letter-spacing: 0.02em;
 }
 
+.dt-python-provider {
+  cursor: help;
+  border-bottom: 1px dotted currentColor;
+}
+
 .dt-summary {
   margin: 0 0 14px;
   padding: 16px 18px;
@@ -1984,6 +1989,15 @@ html.dt-host-light .dt-tooltip {
     }
   }
 
+  function renderPythonProvider(python) {
+    if (!python || !python.path) {
+      return "";
+    }
+    const where = python.resolved && python.resolved !== python.path ? `${python.path} -> ${python.resolved}` : python.path;
+    const tip = `${where}${python.location ? `, installed from ${python.location}` : ""}. Unraid does not ship python3, so the collector depends on whatever provides it: if that is removed, python3 goes with it and the collector does not start again.`;
+    return ` · <span class="dt-python-provider" title="${escapeHtml(tip)}">python3: ${escapeHtml(python.version || "unknown version")} from ${escapeHtml(python.owner)}</span>`;
+  }
+
   function renderDependencyBlocked(payload) {
     const dependency = payload.dependency || {};
     const name = dependency.name || "python3 (3.8 or newer)";
@@ -2820,6 +2834,13 @@ html.dt-host-light .dt-tooltip {
     (payload.warnings || []).forEach((warning) => {
       noticesToRender.push({ tone: "warning", message: warning });
     });
+    const python = payload.python_provider;
+    if (python && python.end_of_support) {
+      noticesToRender.push({
+        tone: "warning",
+        message: `python3 comes from the ${python.owner}, which reached its end of support on ${python.end_of_support}. The collector keeps running while python3 is there, and stops starting once that plugin is removed.`
+      });
+    }
     renderNotices(noticesToRender);
 
     currentSettings = payload.settings || currentSettings;
@@ -2842,7 +2863,7 @@ html.dt-host-light .dt-tooltip {
     }
 
     const refreshSeconds = currentSettings && currentSettings.poll_interval ? currentSettings.poll_interval : 5;
-    meta.textContent = `Refresh: every ${escapeHtml(refreshSeconds)}s`;
+    meta.innerHTML = `Refresh: every ${escapeHtml(refreshSeconds)}s${renderPythonProvider(payload.python_provider)}`;
     detailStore.clear();
     renderPeriodButtons(selectedPeriod);
 

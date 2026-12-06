@@ -71,6 +71,12 @@ log_missing_python() {
   fi
 }
 
+log_python_provider() {
+  local line
+  line="$(php -r 'require "/usr/local/emhttp/plugins/disk.talkers/api/common.php"; $p = disk_talkers_python_provider(disk_talkers_find_python3()); echo "python3 {$p["path"]} ({$p["version"]}) comes from {$p["owner"]}" . ($p["end_of_support"] !== "" ? ", end of support {$p["end_of_support"]}" : "") . ".";' 2>/dev/null)"
+  [ -n "$line" ] && printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$line" >> "$LOG_FILE"
+}
+
 start() {
   read_cfg
 
@@ -89,6 +95,8 @@ start() {
     echo "Disk Talkers dependency missing: ${python_plugin_name}"
     return 0
   fi
+
+  log_python_provider
 
   nohup python3 "$collector" \
     --config "$config" \
