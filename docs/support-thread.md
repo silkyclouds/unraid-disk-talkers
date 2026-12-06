@@ -33,10 +33,11 @@ with the direct plugin URL.
 
 ### Prerequisite
 
-Disk Talkers needs `Python 3 for UNRAID (6.11+)` on the Unraid host.
+Disk Talkers needs `python3` 3.8 or newer on the Unraid host. Another plugin
+may already provide it; if not, search Community Applications for "python".
 
 If Python is not installed yet, Disk Talkers will remain installed and show a
-dependency-required state in the WebUI until the Python plugin is installed.
+dependency-required state in the WebUI until `python3` is available.
 
 ### WebUI method
 
@@ -64,8 +65,8 @@ If `/var/log/disk.talkers.log` contains:
 
 `nohup: failed to run command 'python3': No such file or directory`
 
-install `Python 3 for UNRAID (6.11+)` from Community Applications, then refresh
-the Disk Talkers page.
+install a plugin that provides `python3` from Community Applications, then
+refresh the Disk Talkers page.
 
 ## Support
 

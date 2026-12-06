@@ -22,6 +22,9 @@ if ($pythonPath === '') {
     exit;
 }
 
+$pythonProvider = disk_talkers_python_provider($pythonPath);
+unset($pythonProvider['key']);
+
 $readStatePayload = static function (string $path): array|null {
     if (!is_file($path)) {
         return null;
@@ -111,6 +114,7 @@ if (!is_file($stateFile)) {
             'periods' => new stdClass(),
         ],
         'settings' => disk_talkers_settings_payload($config),
+        'python_provider' => $pythonProvider,
     ], JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT);
     exit;
 }
@@ -138,4 +142,5 @@ if (!is_array($payload)) {
 }
 
 $payload['settings'] = disk_talkers_settings_payload($config);
+$payload['python_provider'] = $pythonProvider;
 echo json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT);

@@ -3,8 +3,8 @@ plugin="disk.talkers"
 config="/boot/config/plugins/${plugin}/${plugin}.cfg"
 collector="/usr/local/emhttp/plugins/${plugin}/scripts/collector.py"
 pidfile="/var/run/${plugin}.pid"
-python_plugin_name="Python 3 for UNRAID (6.11+)"
-python_plugin_url="https://forums.unraid.net/topic/175402-plugin-python-3-for-unraid-611/"
+python_plugin_name="python3 (3.8 or newer)"
+python_plugin_url=""
 
 export PATH="/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
 
@@ -47,7 +47,7 @@ write_dependency_state() {
     "name": "$python_plugin_name",
     "reason": "python3 binary not found on the Unraid host",
     "support_url": "$python_plugin_url",
-    "install_hint": "Install \`Python 3 for UNRAID (6.11+)\` from Community Applications, then refresh this page."
+    "install_hint": "Another plugin may already provide python3. If not, search Community Applications for \"python\", install a plugin that provides python3, then refresh this page."
   },
   "warnings": [],
   "mount_audit": [],
@@ -62,13 +62,19 @@ EOF
 }
 
 log_missing_python() {
-  local note="Disk Talkers requires ${python_plugin_name}. Collector not started because python3 is not available. Install it from Community Applications and refresh Disk Talkers."
+  local note="Disk Talkers requires ${python_plugin_name}. Collector not started because python3 is not available. Install a plugin that provides it from Community Applications and refresh Disk Talkers."
   local last_line
   last_line="$(tail -n 1 "$LOG_FILE" 2>/dev/null || true)"
   mkdir -p "$(dirname "$LOG_FILE")"
   if [[ "$last_line" != *"${note}"* ]]; then
     printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$note" >> "$LOG_FILE"
   fi
+}
+
+log_python_provider() {
+  local line
+  line="$(php -r 'require "/usr/local/emhttp/plugins/disk.talkers/api/common.php"; $p = disk_talkers_python_provider(disk_talkers_find_python3()); echo "python3 {$p["path"]} ({$p["version"]}) comes from {$p["owner"]}" . ($p["end_of_support"] !== "" ? ", end of support {$p["end_of_support"]}" : "") . ".";' 2>/dev/null)"
+  [ -n "$line" ] && printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$line" >> "$LOG_FILE"
 }
 
 start() {
@@ -89,6 +95,8 @@ start() {
     echo "Disk Talkers dependency missing: ${python_plugin_name}"
     return 0
   fi
+
+  log_python_provider
 
   nohup python3 "$collector" \
     --config "$config" \
