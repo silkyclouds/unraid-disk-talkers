@@ -1986,9 +1986,9 @@ html.dt-host-light .dt-tooltip {
 
   function renderDependencyBlocked(payload) {
     const dependency = payload.dependency || {};
-    const name = dependency.name || "Python 3 for UNRAID (6.11+)";
+    const name = dependency.name || "python3 (3.8 or newer)";
     const reason = dependency.reason || "python3 binary not found on the Unraid host";
-    const installHint = dependency.install_hint || "Install `Python 3 for UNRAID (6.11+)` from Community Applications, then refresh this page.";
+    const installHint = dependency.install_hint || 'Another plugin may already provide python3. If not, search Community Applications for "python", install a plugin that provides python3, then refresh this page.';
     const supportUrl = dependency.support_url || "";
 
     const linkHtml = supportUrl
@@ -2004,7 +2004,7 @@ html.dt-host-light .dt-tooltip {
         <div class="dt-dependency-actions">
           ${linkHtml}
         </div>
-        <div class="dt-dependency-note">${escapeHtml(installHint)} Search for <strong>${escapeHtml(name)}</strong> in Community Applications, install it, then refresh Disk Talkers.</div>
+        <div class="dt-dependency-note">${escapeHtml(installHint)}</div>
       </div>
     `;
   }

@@ -14,9 +14,12 @@ Disk Talkers is already testable before Community Apps listing by installing the
 plugin URL directly from Unraid.
 
 Prerequisite:
-Disk Talkers needs `Python 3 for UNRAID (6.11+)` on the Unraid host. Install
-that plugin first from Community Applications, or install it afterward and then
-refresh the Disk Talkers page.
+Disk Talkers needs `python3` 3.8 or newer on the Unraid host. Unraid does not
+ship it; another plugin may already provide it. If not, search Community
+Applications for "python" and install a plugin that provides `python3`, before
+or after Disk Talkers, then refresh the Disk Talkers page. If the plugin that
+provides `python3` is removed, the collector does not start again until
+`python3` is back.
 
 Official support thread:
 `https://forums.unraid.net/topic/198305-plugin-disk-talkers/`
@@ -46,7 +49,7 @@ The plugin page then appears in Unraid under `System Information -> Disk
 Talkers`.
 
 If Python is missing, Disk Talkers will stay installed but show a dependency
-notice until `Python 3 for UNRAID (6.11+)` is installed.
+notice until `python3` is available.
 
 ## Layout
 
@@ -132,5 +135,5 @@ If `/var/log/disk.talkers.log` shows:
 nohup: failed to run command 'python3': No such file or directory
 ```
 
-install `Python 3 for UNRAID (6.11+)` from Community Applications, then refresh
-the Disk Talkers page.
+install a plugin that provides `python3` from Community Applications, then
+refresh the Disk Talkers page.

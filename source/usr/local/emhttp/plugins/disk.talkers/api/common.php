@@ -3,8 +3,8 @@ declare(strict_types=1);
 
 const DISK_TALKERS_PLUGIN = 'disk.talkers';
 const DISK_TALKERS_CONFIG_PATH = '/boot/config/plugins/disk.talkers/disk.talkers.cfg';
-const DISK_TALKERS_PYTHON_PLUGIN_NAME = 'Python 3 for UNRAID (6.11+)';
-const DISK_TALKERS_PYTHON_PLUGIN_SUPPORT_URL = 'https://forums.unraid.net/topic/175402-plugin-python-3-for-unraid-611/';
+const DISK_TALKERS_PYTHON_PLUGIN_NAME = 'python3 (3.8 or newer)';
+const DISK_TALKERS_PYTHON_PLUGIN_SUPPORT_URL = '';
 const DISK_TALKERS_UNRAID_PATH = '/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin';
 
 function disk_talkers_defaults(): array {
@@ -109,7 +109,7 @@ function disk_talkers_dependency_payload(): array {
         'name' => DISK_TALKERS_PYTHON_PLUGIN_NAME,
         'reason' => 'python3 binary not found on the Unraid host',
         'support_url' => DISK_TALKERS_PYTHON_PLUGIN_SUPPORT_URL,
-        'install_hint' => 'Install `Python 3 for UNRAID (6.11+)` from Community Applications, then refresh this page.',
+        'install_hint' => 'Another plugin may already provide python3. If not, search Community Applications for "python", install a plugin that provides python3, then refresh this page.',
     ];
 }
 

@@ -13,7 +13,7 @@
   <Overview>
     Identifies the apps, containers, VMs, and host services that are touching your disks, helps surface /mnt/user and array-backed mounts that may be causing avoidable spin-ups, and provides lightweight historical attribution with estimated energy and cost.
   </Overview>
-  <Requires>Python 3 for UNRAID (6.11+)</Requires>
+  <Requires>python3 (3.8 or newer) on the host, provided by another plugin</Requires>
   <MinVer>6.12.0</MinVer>
   <Project>https://github.com/silkyclouds/unraid-disk-talkers</Project>
   <Support>https://forums.unraid.net/topic/198305-plugin-disk-talkers/</Support>

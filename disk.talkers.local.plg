@@ -110,7 +110,8 @@ if ! command -v python3 >/dev/null 2>&amp;1; then
 echo ""
 echo " NOTE: Python dependency missing."
 echo " Disk Talkers is installed, but the collector was not started."
-echo " Install 'Python 3 for UNRAID (6.11+)' from Community Applications,"
+echo " It needs python3 (3.8 or newer). Install a plugin that provides"
+echo " it from Community Applications (search for \"python\"),"
 echo " then refresh the Disk Talkers page."
 fi
 echo "----------------------------------------------------"
