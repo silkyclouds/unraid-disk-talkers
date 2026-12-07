@@ -14,6 +14,7 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import sqlite3
 import struct
 import subprocess
@@ -34,6 +35,11 @@ SHARES_RUNTIME_INI = "/var/local/emhttp/shares.ini"
 LOCK_PATH = "/tmp/disk.talkers/collector.lock"
 DEFAULT_STATE_PATH = "/tmp/disk.talkers/state.json"
 DEFAULT_HISTORY_PATH = f"/boot/config/plugins/{PLUGIN_NAME}/history.sqlite3"
+# Samples are collected here (RAM) and written to the history file in one transaction per
+# HISTORY_FLUSH_INTERVAL. The history file sits on the USB boot flash by default, and each
+# SQLite commit there costs about 20 flash writes; one commit per sample (every 5 minutes)
+# was about 6,900 flash writes a day.
+DEFAULT_HISTORY_PENDING_PATH = "/tmp/disk.talkers/history-pending.sqlite3"
 FRONTDOOR_MOUNTS = ["/mnt/user", "/mnt/user0"]
 DEFAULT_HDD_POWER_MIN_W = 6.0
 DEFAULT_HDD_POWER_MAX_W = 9.0
@@ -90,6 +96,10 @@ FUSER_BUSY_CACHE_SECONDS = 5.0
 FUSER_IDLE_CACHE_SECONDS = 15.0
 OPEN_PATHS_CACHE_TTL = 5.0
 DEFAULT_HISTORY_SAMPLE_INTERVAL = 300
+# Buckets are hourly, so one write per hour keeps the stored history the same; a power cut
+# loses at most this much (a clean stop or array stop writes it first). 0 = write every sample.
+DEFAULT_HISTORY_FLUSH_INTERVAL = 3600
+HISTORY_RETENTION_SECONDS = 370 * 86400
 HISTORY_SUMMARY_CACHE_SECONDS = 60.0
 HISTORY_BUCKET_SECONDS = 3600
 SPINUP_CAPTURE_WINDOW_SECONDS = 30.0
@@ -1099,6 +1109,142 @@ def talker_sort_key(item: dict[str, Any]) -> tuple[int, int, float, str]:
     )
 
 
+HISTORY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS disk_state_history (
+    bucket_start INTEGER NOT NULL,
+    disk_id TEXT NOT NULL,
+    spun_up_seconds REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (bucket_start, disk_id)
+);
+
+CREATE TABLE IF NOT EXISTS disk_talker_history (
+    bucket_start INTEGER NOT NULL,
+    disk_id TEXT NOT NULL,
+    talker_id TEXT NOT NULL,
+    talker_name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    icon_json TEXT NOT NULL,
+    seconds REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (bucket_start, disk_id, talker_id)
+);
+
+CREATE TABLE IF NOT EXISTS disk_temperature_history (
+    bucket_start INTEGER NOT NULL,
+    disk_id TEXT NOT NULL,
+    avg_temp_c REAL NOT NULL DEFAULT 0,
+    min_temp_c REAL NOT NULL DEFAULT 0,
+    max_temp_c REAL NOT NULL DEFAULT 0,
+    sample_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (bucket_start, disk_id)
+);
+
+CREATE TABLE IF NOT EXISTS disk_spinup_sessions (
+    disk_id TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER,
+    duration_seconds REAL NOT NULL DEFAULT 0,
+    trigger_talker_id TEXT NOT NULL,
+    trigger_talker_name TEXT NOT NULL,
+    trigger_kind TEXT NOT NULL,
+    trigger_icon_json TEXT NOT NULL,
+    trigger_paths_json TEXT NOT NULL,
+    PRIMARY KEY (disk_id, started_at)
+);
+"""
+
+
+class HistoryUnavailable(RuntimeError):
+    """The history file's file system is not mounted (for example a pool before the array starts)."""
+
+
+def check_history_target(path: str) -> None:
+    # parent.mkdir(parents=True) below would otherwise create /mnt/<pool>/... in RAM under an
+    # unmounted mount point, and the history written there would vanish at the next boot.
+    parts = pathlib.Path(path).parts
+    if len(parts) >= 3 and parts[1] in ("mnt", "boot"):
+        root = os.path.join("/", parts[1]) if parts[1] == "boot" else os.path.join("/", parts[1], parts[2])
+        if not os.path.ismount(root):
+            raise HistoryUnavailable(f"{root} is not mounted")
+
+
+# The summary reads the saved history and the pending samples together: these TEMP views shadow
+# the main tables (SQLite looks up unqualified names in temp first) and merge rows exactly as
+# flush() will, so the page shows the same numbers before and after a flush.
+PENDING_VIEWS = """
+CREATE TEMP VIEW disk_state_history AS
+    SELECT bucket_start, disk_id, SUM(spun_up_seconds) AS spun_up_seconds
+    FROM (SELECT bucket_start, disk_id, spun_up_seconds FROM main.disk_state_history
+          UNION ALL SELECT bucket_start, disk_id, spun_up_seconds FROM pending.disk_state_history)
+    GROUP BY bucket_start, disk_id;
+CREATE TEMP VIEW disk_talker_history AS
+    SELECT bucket_start, disk_id, talker_id, talker_name, kind, icon_json, SUM(seconds) AS seconds, MAX(src) AS src
+    FROM (SELECT *, 0 AS src FROM main.disk_talker_history
+          UNION ALL SELECT *, 1 AS src FROM pending.disk_talker_history)
+    GROUP BY bucket_start, disk_id, talker_id;
+CREATE TEMP VIEW disk_temperature_history AS
+    SELECT bucket_start, disk_id,
+        SUM(avg_temp_c * sample_count) / SUM(sample_count) AS avg_temp_c,
+        MIN(min_temp_c) AS min_temp_c, MAX(max_temp_c) AS max_temp_c, SUM(sample_count) AS sample_count
+    FROM (SELECT * FROM main.disk_temperature_history UNION ALL SELECT * FROM pending.disk_temperature_history)
+    GROUP BY bucket_start, disk_id;
+CREATE TEMP VIEW disk_spinup_sessions AS
+    SELECT disk_id, started_at, ended_at, duration_seconds, trigger_talker_id, trigger_talker_name,
+        trigger_kind, trigger_icon_json, trigger_paths_json, MAX(src) AS src
+    FROM (SELECT *, 0 AS src FROM main.disk_spinup_sessions UNION ALL SELECT *, 1 AS src FROM pending.disk_spinup_sessions)
+    GROUP BY disk_id, started_at;
+"""
+
+# Same merge rules as the per-sample upserts in record_payload/record_spinup_session.
+FLUSH_STATEMENTS = (
+    """
+    INSERT INTO main.disk_state_history(bucket_start, disk_id, spun_up_seconds)
+    SELECT bucket_start, disk_id, spun_up_seconds FROM pending.disk_state_history WHERE true
+    ON CONFLICT(bucket_start, disk_id)
+    DO UPDATE SET spun_up_seconds = spun_up_seconds + excluded.spun_up_seconds
+    """,
+    """
+    INSERT INTO main.disk_talker_history(bucket_start, disk_id, talker_id, talker_name, kind, icon_json, seconds)
+    SELECT bucket_start, disk_id, talker_id, talker_name, kind, icon_json, seconds FROM pending.disk_talker_history WHERE true
+    ON CONFLICT(bucket_start, disk_id, talker_id)
+    DO UPDATE SET
+        talker_name = excluded.talker_name,
+        kind = excluded.kind,
+        icon_json = excluded.icon_json,
+        seconds = seconds + excluded.seconds
+    """,
+    """
+    INSERT INTO main.disk_temperature_history(bucket_start, disk_id, avg_temp_c, min_temp_c, max_temp_c, sample_count)
+    SELECT bucket_start, disk_id, avg_temp_c, min_temp_c, max_temp_c, sample_count FROM pending.disk_temperature_history WHERE true
+    ON CONFLICT(bucket_start, disk_id)
+    DO UPDATE SET
+        avg_temp_c = ((disk_temperature_history.avg_temp_c * disk_temperature_history.sample_count)
+            + (excluded.avg_temp_c * excluded.sample_count))
+            / (disk_temperature_history.sample_count + excluded.sample_count),
+        min_temp_c = MIN(disk_temperature_history.min_temp_c, excluded.min_temp_c),
+        max_temp_c = MAX(disk_temperature_history.max_temp_c, excluded.max_temp_c),
+        sample_count = disk_temperature_history.sample_count + excluded.sample_count
+    """,
+    """
+    INSERT INTO main.disk_spinup_sessions(
+        disk_id, started_at, ended_at, duration_seconds, trigger_talker_id, trigger_talker_name,
+        trigger_kind, trigger_icon_json, trigger_paths_json
+    )
+    SELECT disk_id, started_at, ended_at, duration_seconds, trigger_talker_id, trigger_talker_name,
+        trigger_kind, trigger_icon_json, trigger_paths_json FROM pending.disk_spinup_sessions WHERE true
+    ON CONFLICT(disk_id, started_at)
+    DO UPDATE SET
+        ended_at = excluded.ended_at,
+        duration_seconds = excluded.duration_seconds,
+        trigger_talker_id = excluded.trigger_talker_id,
+        trigger_talker_name = excluded.trigger_talker_name,
+        trigger_kind = excluded.trigger_kind,
+        trigger_icon_json = excluded.trigger_icon_json,
+        trigger_paths_json = excluded.trigger_paths_json
+    """,
+)
+HISTORY_TABLES = ("disk_state_history", "disk_talker_history", "disk_temperature_history", "disk_spinup_sessions")
+
+
 class HistoryStore:
     def __init__(
         self,
@@ -1112,8 +1258,12 @@ class HistoryStore:
         offpeak_start: str = DEFAULT_ELECTRICITY_OFFPEAK_START,
         offpeak_end: str = DEFAULT_ELECTRICITY_OFFPEAK_END,
         currency_symbol: str = DEFAULT_CURRENCY_SYMBOL,
+        pending_path: str | None = None,
     ):
         self.path = path
+        # None = write every sample straight to the history file (the --once page refresh only reads).
+        self.pending_path = pending_path
+        self.last_error = ""
         self.power_min_w = max(0.0, float(power_min_w))
         self.power_max_w = max(self.power_min_w, float(power_max_w))
         self.tariff_mode = tariff_mode if tariff_mode in {"single", "dual"} else DEFAULT_ELECTRICITY_TARIFF_MODE
@@ -1128,57 +1278,80 @@ class HistoryStore:
         self._schema_ready = False
 
     def connect(self) -> sqlite3.Connection:
+        check_history_target(self.path)
         target = pathlib.Path(self.path)
         target.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(target))
         conn.row_factory = sqlite3.Row
         if not self._schema_ready:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS disk_state_history (
-                    bucket_start INTEGER NOT NULL,
-                    disk_id TEXT NOT NULL,
-                    spun_up_seconds REAL NOT NULL DEFAULT 0,
-                    PRIMARY KEY (bucket_start, disk_id)
-                );
-
-                CREATE TABLE IF NOT EXISTS disk_talker_history (
-                    bucket_start INTEGER NOT NULL,
-                    disk_id TEXT NOT NULL,
-                    talker_id TEXT NOT NULL,
-                    talker_name TEXT NOT NULL,
-                    kind TEXT NOT NULL,
-                    icon_json TEXT NOT NULL,
-                    seconds REAL NOT NULL DEFAULT 0,
-                    PRIMARY KEY (bucket_start, disk_id, talker_id)
-                );
-
-                CREATE TABLE IF NOT EXISTS disk_temperature_history (
-                    bucket_start INTEGER NOT NULL,
-                    disk_id TEXT NOT NULL,
-                    avg_temp_c REAL NOT NULL DEFAULT 0,
-                    min_temp_c REAL NOT NULL DEFAULT 0,
-                    max_temp_c REAL NOT NULL DEFAULT 0,
-                    sample_count INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY (bucket_start, disk_id)
-                );
-
-                CREATE TABLE IF NOT EXISTS disk_spinup_sessions (
-                    disk_id TEXT NOT NULL,
-                    started_at INTEGER NOT NULL,
-                    ended_at INTEGER,
-                    duration_seconds REAL NOT NULL DEFAULT 0,
-                    trigger_talker_id TEXT NOT NULL,
-                    trigger_talker_name TEXT NOT NULL,
-                    trigger_kind TEXT NOT NULL,
-                    trigger_icon_json TEXT NOT NULL,
-                    trigger_paths_json TEXT NOT NULL,
-                    PRIMARY KEY (disk_id, started_at)
-                );
-                """
-            )
+            conn.executescript(HISTORY_SCHEMA)
             self._schema_ready = True
         return conn
+
+    def connect_pending(self) -> sqlite3.Connection:
+        target = pathlib.Path(str(self.pending_path))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(target))
+        conn.executescript(HISTORY_SCHEMA)
+        return conn
+
+    def write_connection(self) -> sqlite3.Connection:
+        return self.connect_pending() if self.pending_path else self.connect()
+
+    def summary_connection(self) -> sqlite3.Connection:
+        try:
+            conn = self.connect()
+        except (HistoryUnavailable, sqlite3.Error, OSError) as exc:
+            # Show what is still in RAM rather than no history at all.
+            self.last_error = f"History file {self.path} unavailable: {exc}"
+            conn = sqlite3.connect(":memory:")
+            conn.row_factory = sqlite3.Row
+            conn.executescript(HISTORY_SCHEMA)
+        pending = self.pending_path or DEFAULT_HISTORY_PENDING_PATH
+        if os.path.isfile(pending):
+            conn.execute("ATTACH DATABASE ? AS pending", (pending,))
+            conn.executescript(PENDING_VIEWS)
+        return conn
+
+    def flush(self) -> bool:
+        """Move pending samples into the history file in one transaction. True when nothing is left pending."""
+        if not self.pending_path or not os.path.isfile(self.pending_path):
+            return True
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = self.connect()
+            conn.isolation_level = None
+            conn.execute("ATTACH DATABASE ? AS pending", (self.pending_path,))
+            # The pending file may predate this process (left by a crash), so create its tables too.
+            conn.executescript(HISTORY_SCHEMA.replace("CREATE TABLE IF NOT EXISTS ", "CREATE TABLE IF NOT EXISTS pending."))
+            pending_rows = sum(
+                int(conn.execute(f"SELECT COUNT(*) FROM pending.{table}").fetchone()[0]) for table in HISTORY_TABLES
+            )
+            if pending_rows == 0:
+                self.last_error = ""
+                return True
+            cutoff = int(time.time()) - HISTORY_RETENTION_SECONDS
+            # One transaction across both files: either the samples move, or they stay pending.
+            conn.execute("BEGIN IMMEDIATE")
+            for statement in FLUSH_STATEMENTS:
+                conn.execute(statement)
+            conn.execute("DELETE FROM main.disk_spinup_sessions WHERE started_at < ?", (cutoff,))
+            for table in ("disk_state_history", "disk_talker_history", "disk_temperature_history"):
+                conn.execute(f"DELETE FROM main.{table} WHERE bucket_start < ?", (cutoff - (cutoff % HISTORY_BUCKET_SECONDS),))
+            for table in HISTORY_TABLES:
+                conn.execute(f"DELETE FROM pending.{table}")
+            conn.execute("COMMIT")
+            self.last_error = ""
+            return True
+        except (HistoryUnavailable, sqlite3.Error, OSError) as exc:
+            if conn is not None and conn.in_transaction:
+                conn.execute("ROLLBACK")
+            self.last_error = f"History not saved to {self.path}: {exc}. The samples stay in RAM and are retried."
+            print(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} {self.last_error}", file=sys.stderr, flush=True)
+            return False
+        finally:
+            if conn is not None:
+                conn.close()
 
     def record_spinup_session(self, session: dict[str, Any]) -> None:
         started_at = int(session.get("started_at", 0) or 0)
@@ -1198,7 +1371,7 @@ class HistoryStore:
         duration_seconds = max(0.0, float(session.get("duration_seconds", 0.0) or 0.0))
         trigger_paths = list(session.get("trigger_paths") or [])
 
-        with self.connect() as conn:
+        with self.write_connection() as conn:
             conn.execute(
                 """
                 INSERT INTO disk_spinup_sessions(
@@ -1245,7 +1418,7 @@ class HistoryStore:
         ts = int(timestamp or time.time())
         bucket_start = ts - (ts % HISTORY_BUCKET_SECONDS)
         disks = payload.get("disks", [])
-        with self.connect() as conn:
+        with self.write_connection() as conn:
             for disk in disks:
                 # Array disks are recorded while spun up; pools are recorded while
                 # mounted and not spun down, so they get usage history too (users
@@ -1371,7 +1544,7 @@ class HistoryStore:
         timeline_point_counts = {"daily": 24, "weekly": 7, "monthly": 30, "yearly": 12}
 
         icon_cache: dict[str, dict[str, Any]] = {}
-        with self.connect() as conn:
+        with self.summary_connection() as conn:
             periods: dict[str, Any] = {}
             for period, window_seconds in HISTORY_PERIODS.items():
                 since = int((now_local - dt.timedelta(seconds=window_seconds)).timestamp())
@@ -2742,7 +2915,19 @@ def run_daemon(
     publish_interval: int,
     history_store: HistoryStore | None = None,
     history_sample_interval: int = DEFAULT_HISTORY_SAMPLE_INTERVAL,
+    history_flush_interval: int = DEFAULT_HISTORY_FLUSH_INTERVAL,
 ) -> None:
+    # rc stop and the array stop (event stopping_svcs) send SIGTERM: leave the loop and write the
+    # pending history first, instead of dying with up to an hour of samples in RAM.
+    stop_requested = False
+
+    def request_stop(signum: int, frame: Any) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
+
     pathlib.Path(os.path.dirname(LOCK_PATH)).mkdir(parents=True, exist_ok=True)
     with open(LOCK_PATH, "w", encoding="utf-8") as lock_handle:
         fcntl.flock(lock_handle, fcntl.LOCK_EX)
@@ -2753,8 +2938,12 @@ def run_daemon(
         last_history_sample = 0.0
         next_history_summary = 0.0
         history_summary: dict[str, Any] | None = None
+        if history_store is not None:
+            # Samples left in RAM by a collector that was killed earlier in this boot.
+            history_store.flush()
+        next_history_flush = time.time() + float(history_flush_interval)
 
-        while True:
+        while not stop_requested:
             try:
                 closed_sessions = collector.refresh_inventory_if_needed()
                 collector.drain_kernel_events()
@@ -2787,8 +2976,13 @@ def run_daemon(
                             history_summary = history_store.build_summary(collector.disks, active_sessions=collector.sessions)
                             next_history_summary = now + HISTORY_SUMMARY_CACHE_SECONDS
                         payload["history"] = history_summary
+                        if history_store.last_error:
+                            payload.setdefault("warnings", []).append(history_store.last_error)
                     write_state(state_file, payload)
                     next_publish = now + float(publish_interval)
+                if history_store is not None and history_store.pending_path and now >= next_history_flush:
+                    history_store.flush()
+                    next_history_flush = now + float(history_flush_interval)
             except Exception as exc:  # pragma: no cover - runtime guard on Unraid host
                 error_payload = {
                     "ok": False,
@@ -2798,6 +2992,9 @@ def run_daemon(
                 }
                 write_state(state_file, error_payload)
             time.sleep(LOOP_SLEEP_SECONDS)
+
+        if history_store is not None:
+            history_store.flush()
 
 
 def main() -> int:
@@ -2819,6 +3016,7 @@ def main() -> int:
     state_file = cfg.get("STATE_FILE", args.state_file)
     history_file = cfg.get("HISTORY_FILE", args.history_file)
     history_sample_interval = max(60, int(cfg.get("HISTORY_SAMPLE_INTERVAL", args.history_sample_interval)))
+    history_flush_interval = max(0, int(cfg.get("HISTORY_FLUSH_INTERVAL", DEFAULT_HISTORY_FLUSH_INTERVAL)))
     power_min_w = max(0.0, float(cfg.get("HDD_POWER_MIN_W", DEFAULT_HDD_POWER_MIN_W)))
     power_max_w = max(power_min_w, float(cfg.get("HDD_POWER_MAX_W", DEFAULT_HDD_POWER_MAX_W)))
     tariff_mode = cfg.get("ELECTRICITY_TARIFF_MODE", DEFAULT_ELECTRICITY_TARIFF_MODE).lower()
@@ -2839,6 +3037,7 @@ def main() -> int:
         offpeak_start=offpeak_start,
         offpeak_end=offpeak_end,
         currency_symbol=currency_symbol,
+        pending_path=DEFAULT_HISTORY_PENDING_PATH if history_flush_interval > 0 and not args.once else None,
     )
 
     if args.once:
@@ -2853,6 +3052,7 @@ def main() -> int:
         publish_interval,
         history_store=history_store,
         history_sample_interval=history_sample_interval,
+        history_flush_interval=history_flush_interval,
     )
     return 0
 

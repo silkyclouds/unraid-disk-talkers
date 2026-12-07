@@ -17,6 +17,7 @@ function disk_talkers_defaults(): array {
         'LOG_FILE' => '/var/log/disk.talkers.log',
         'HISTORY_FILE' => '/boot/config/plugins/disk.talkers/history.sqlite3',
         'HISTORY_SAMPLE_INTERVAL' => '300',
+        'HISTORY_FLUSH_INTERVAL' => '3600',
         'HDD_POWER_MIN_W' => '6',
         'HDD_POWER_MAX_W' => '9',
         'CURRENCY_SYMBOL' => '€',
