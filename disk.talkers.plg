@@ -134,9 +134,12 @@ chmod +x "&emhttpLOC;/scripts/rc.&name;" || true
 chmod +x "&emhttpLOC;/event/started" || true
 chmod +x "&emhttpLOC;/event/stopping_svcs" || true
 
+# rc start decides: it starts the collector only when SERVICE is enable and the array is
+# started. At boot, plugins install before the array starts, so event/started starts it then.
+start_note=""
 if [ -x "&emhttpLOC;/scripts/rc.&name;" ]; then
   if command -v python3 >/dev/null 2>&amp;1; then
-    "&emhttpLOC;/scripts/rc.&name;" restart >/dev/null 2>&amp;1 || true
+    start_note="$("&emhttpLOC;/scripts/rc.&name;" restart 2>&amp;1 | tail -n 1)" || true
   else
     "&emhttpLOC;/scripts/rc.&name;" once >/dev/null 2>&amp;1 || true
   fi
@@ -146,6 +149,9 @@ echo ""
 echo "----------------------------------------------------"
 echo " Disk Talkers installed."
 echo " Version: &version;"
+if [ -n "$start_note" ]; then
+echo " Collector: $start_note"
+fi
 if ! command -v python3 >/dev/null 2>&amp;1; then
 echo ""
 echo " NOTE: Python dependency missing."

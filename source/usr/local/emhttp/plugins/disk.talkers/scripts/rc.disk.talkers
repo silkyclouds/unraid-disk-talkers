@@ -61,6 +61,66 @@ write_dependency_state() {
 EOF
 }
 
+# The array is started when Unraid's own state says so: emhttpd rewrites var.ini before every
+# array event, and fsState="Started" means the array and its file systems are up (the same test
+# Unraid's webgui uses in scripts/rsyslog_config). No var.ini yet (early boot, plugins install
+# before emhttpd has started the array) counts as not started.
+array_started() {
+  grep -qx 'fsState="Started"' /var/local/emhttp/var.ini 2>/dev/null
+}
+
+# Replace the page state with a notice (collector turned off, or waiting for the array), so the
+# page says why it shows no live data instead of starting the collector itself.
+write_notice_state() {
+  local mode="$1" note="$2"
+  mkdir -p "$(dirname "$STATE_FILE")"
+
+  cat > "$STATE_FILE" <<EOF
+{
+  "ok": true,
+  "generated_at": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")",
+  "collector_mode": "${mode}",
+  "warnings": ["${note}"],
+  "mount_audit": [],
+  "array_talkers": [],
+  "disks": [],
+  "history": {
+    "default_period": "daily",
+    "periods": {}
+  }
+}
+EOF
+}
+
+log_once() {
+  local note="$1" last_line
+  last_line="$(tail -n 1 "$LOG_FILE" 2>/dev/null || true)"
+  mkdir -p "$(dirname "$LOG_FILE")"
+  if [[ "$last_line" != *"${note}"* ]]; then
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$note" >> "$LOG_FILE"
+  fi
+}
+
+disabled_note="Disk Talkers is turned off (SERVICE is not enable in ${config}), so the collector was not started. Set SERVICE=enable there to turn it back on."
+array_note="The array is not started. The Disk Talkers collector starts when the array starts and stops when it stops."
+
+# Returns 0 when the collector may run now; otherwise writes the reason to the page state and the log.
+may_run() {
+  if [ "$SERVICE" != "enable" ]; then
+    write_notice_state "disabled" "$disabled_note"
+    log_once "$disabled_note"
+    echo "Disk Talkers is turned off (SERVICE=\"${SERVICE}\" in ${config}); not starting"
+    return 1
+  fi
+  if ! array_started; then
+    write_notice_state "waiting-for-array" "$array_note"
+    log_once "$array_note"
+    echo "Array not started; Disk Talkers will start with the array"
+    return 1
+  fi
+  return 0
+}
+
 log_missing_python() {
   local note="Disk Talkers requires ${python_plugin_name}. Collector not started because python3 is not available. Install it from Community Applications and refresh Disk Talkers."
   local last_line
@@ -78,6 +138,8 @@ start() {
     echo "Disk Talkers already running"
     return 0
   fi
+
+  may_run || return 0
 
   mkdir -p "$(dirname "$STATE_FILE")"
   mkdir -p /tmp/disk.talkers
@@ -119,6 +181,8 @@ restart() {
 
 run_once() {
   read_cfg
+
+  may_run || return 0
 
   if ! has_python; then
     write_dependency_state
